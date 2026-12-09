@@ -890,7 +890,8 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
             <span class="theme-toggle-icon theme-toggle-moon"></span>
           </button>
           <div class="sdot" id="sdot" title="Status de sincronização"></div>
-          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1</span>
+          <span id="checklist-sync-status" role="status" style="font-size:.7rem;max-width:200px;"></span>
+          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.1-sync</span>
         </div>
       </div>
       <div id="p-operacional" class="panel on"></div>
@@ -930,6 +931,104 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
 <div id="toast"></div>
 <!-- JS INJECTED BELOW -->
 <script>
+/* Fila durável: apenas campos alterados são enviados, com confirmação do servidor. */
+(function(root){
+  'use strict';
+  const copy=value=>JSON.parse(JSON.stringify(value));
+  function diff(before,after,path='',out={}){
+    for(const key of new Set([...Object.keys(before||{}),...Object.keys(after||{})])){
+      const a=before?.[key],b=after?.[key],p=path?`${path}/${key}`:key;
+      if(JSON.stringify(a)===JSON.stringify(b))continue;
+      if(b&&typeof b==='object'&&!Array.isArray(b))diff(a,b,p,out);
+      else out[p]=b===undefined?null:copy(b);
+    }
+    return out;
+  }
+  function merge(current,patch){
+    const result=copy(current||{});
+    // Uma aba antiga com rascunho não pode reabrir nem alterar uma entrega concluída.
+    if(result.status==='feito'&&patch.status!=='feito')return result;
+    for(const [path,value] of Object.entries(patch)){
+      const parts=path.split('/');let target=result;
+      for(const key of parts.slice(0,-1))target=target[key]||(target[key]={});
+      const key=parts.at(-1);
+      if(value===null)delete target[key];else target[key]=copy(value);
+    }
+    return result;
+  }
+  function create({storage,key,write,onChange=()=>{},onError=()=>{}}){
+    let queue=JSON.parse(storage.getItem(key)||'{}');
+    const active=new Set(),baseline={};
+    const persist=()=>storage.setItem(key,JSON.stringify(queue));
+    async function flush(path){
+      if(active.has(path)||!queue[path])return;
+      active.add(path);
+      const entry=queue[path];
+      try{
+        const result=await write(path,entry.patch);
+        if(!result)return;
+        if(queue[path]===entry){
+          delete queue[path];
+          try{persist();}catch(error){queue[path]=entry;throw error;}
+        }
+      }catch(error){onError(error);}
+      finally{active.delete(path);onChange();}
+      if(queue[path]&&queue[path]!==entry)flush(path);
+    }
+    return {
+      count:()=>Object.keys(queue).length,
+      observe(path,value){if(!queue[path])baseline[path]=copy(value||{});},
+      enqueue(path,value){
+        const patch=diff(baseline[path]||{},value);
+        if(!Object.keys(patch).length)return;
+        const previous=queue[path];
+        queue[path]={patch:{...previous?.patch,...patch}};
+        // Em falta de espaço, preserve também em memória e avise para não fechar a aba.
+        persist();
+        baseline[path]=copy(value);
+        onChange();flush(path);
+      },
+      overlay(data){
+        const result=copy(data||{});
+        for(const [path,entry] of Object.entries(queue)){
+          const [date,id]=path.split('/');
+          result[date]||={};result[date][id]=merge(result[date][id],entry.patch);
+        }
+        return result;
+      },
+      retry(){for(const path of Object.keys(queue))flush(path);}
+    };
+  }
+  // Mescla alterações locais com o estado atual, inclusive listas identificadas por id.
+  function mergeState(before,after,current){
+    if(JSON.stringify(before)===JSON.stringify(after))return current;
+    if(after===undefined)return undefined;
+    if(Array.isArray(after)){
+      const old=Array.isArray(before)?before:[],remote=Array.isArray(current)?current:[];
+      if([...old,...after,...remote].every(item=>item&&typeof item==='object'&&item.id)){
+        const a=Object.fromEntries(old.map(item=>[item.id,item]));
+        const b=Object.fromEntries(after.map(item=>[item.id,item]));
+        const c=Object.fromEntries(remote.map(item=>[item.id,item]));
+        return Object.values(mergeState(a,b,c));
+      }
+      return copy(after);
+    }
+    if(after&&typeof after==='object'){
+      const result=copy(current&&typeof current==='object'?current:{});
+      for(const key of new Set([...Object.keys(before||{}),...Object.keys(after)])){
+        const value=mergeState(before?.[key],after[key],current?.[key]);
+        if(value===undefined)delete result[key];else result[key]=value;
+      }
+      return result;
+    }
+    return after;
+  }
+  const api={create,diff,merge,mergeState};
+  if(typeof module!=='undefined')module.exports=api;else root.ChecklistSync=api;
+})(typeof window==='undefined'?globalThis:window);
+
+</script>
+<script>
 // ══════════════════════════════════════
 // CONFIG — placeholders, troque pelos seus dados
 // ══════════════════════════════════════
@@ -963,6 +1062,8 @@ function _isPlaceholderConfig(){
 let S=null,me=null,toastT=null;
 let _fbReady=false,_db=null,_fbUsable=false;
 let _savePending=false,_saveQueue=null;
+let _generalBase=null;
+let _completionQueue=null,_completionStorageError=false;
 let _compCache=null,_compSnapReceived=false,_compMigrated=false,_legacyCompletions=null,_legacyChecked=false;
 
 // Tenta inicializar o Firebase — se a config ainda é placeholder ou falha, o app
@@ -1045,6 +1146,7 @@ function openModal(html){const b=document.getElementById('modal-body');if(b&&htm
 function openWideModal(html){openModal(html);const m=document.querySelector('#gen-modal .modal');if(m)m.style.maxWidth='960px';}
 function closeModal(){document.getElementById('gen-modal').classList.remove('show');}
 function setSdot(state){
+  if(state==='ok'&&(_completionStorageError||_completionQueue?.count()))state='saving';
   const el=document.getElementById('sdot');if(!el)return;
   const map={loading:'#94a3b8',ok:'#22c55e',saving:'#f59e0b',err:'#ef4444',off:'#64748b',local:'#60a5fa'};
   el.style.background=map[state]||'#94a3b8';
@@ -1243,10 +1345,7 @@ function migrateState(d){
   if(!d.op.checklistModelos||typeof d.op.checklistModelos!=='object')d.op.checklistModelos={};
   if(!d.op.checklistModelos[OPLOJA]||!d.op.checklistModelos[OPLOJA].length)d.op.checklistModelos[OPLOJA]=seedChecklistModelos();
   if((d.v||1)<3){
-    // Força a recarga dos checklists oficiais do Sr. Antonio (baseados nos POPs),
-    // substituindo qualquer versão de teste que tenha ficado salva no navegador ou no Firebase.
-    // v3: Cozinha consolidada em 2 checklists (Abertura/Fechamento) — só o Chef responde.
-    d.op.checklistModelos[OPLOJA]=seedChecklistModelos();
+    // Preserve os IDs existentes: regenerá-los desconecta os preenchimentos do histórico.
     d.v=3;
   }
   if(!d.op.faq||typeof d.op.faq!=='object')d.op.faq={};
@@ -1271,7 +1370,7 @@ function migrateState(d){
   return d;
 }
 function loadLocal(){try{const d=JSON.parse(localStorage.getItem(SK)||'null');return(d&&d.v)?d:null;}catch(e){return null;}}
-function saveLocalCache(){try{localStorage.setItem(SK,JSON.stringify(S));}catch(e){console.warn('Cache local cheio ou indisponível:',e);}}
+function saveLocalCache(){if(!S)return;try{localStorage.setItem(SK,JSON.stringify(S));}catch(e){console.warn('Cache local cheio ou indisponível:',e);}}
 async function loadGH(){
   try{
     const r=await fetch(GH_RAW+'?t='+Date.now());
@@ -1289,12 +1388,18 @@ function _fbSave(attempt=0){
   setSdot('saving');
   // Os checklists preenchidos (completions) NÃO vão dentro deste "estado geral" — eles têm
   // seu próprio nó no Firebase (_FBCOMP) e são salvos item a item por _fbSaveCompletion().
-  // Assim, salvar o estado geral (tarefas, manutenção, etc.) nunca sobrescreve/apaga um
-  // checklist que outro aparelho acabou de finalizar.
+  // O estado geral também usa transação e mescla somente as alterações deste aparelho.
   const _opSemCompletions={...(S.op||{})};
   delete _opSemCompletions.completions;
-  const toSave={...S,op:_opSemCompletions};
-  _db.ref(_FBKEY).set(toSave).then(()=>{
+  const toSave=JSON.parse(JSON.stringify({...S,op:_opSemCompletions}));
+  const before=_generalBase||{};
+  _db.ref(_FBKEY).transaction(current=>ChecklistSync.mergeState(before,toSave,current||{}),undefined,false).then(result=>{
+    if(!result.committed)throw new Error('Salvamento não confirmado');
+    const confirmed=result.snapshot.val();
+    S=migrateState(ChecklistSync.mergeState(toSave,S,confirmed));
+    _generalBase=JSON.parse(JSON.stringify(confirmed));
+    delete _generalBase.op?.completions;
+    _applyCompCache();
     _savePending=false;
     saveLocalCache();
     setSdot('ok');
@@ -1314,6 +1419,7 @@ function _fbSave(attempt=0){
 }
 function saveLocal(){
   S.lastUp=new Date().toISOString();
+  saveLocalCache();
   if(!_fbUsable){saveLocalCache();setSdot('local');return;}
   if(!_fbReady){saveLocalCache();return;}
   if(_savePending){_saveQueue=true;}
@@ -1323,29 +1429,60 @@ function saveLocal(){
 // Grava/lê SÓ o checklist específico que mudou, num nó separado do Firebase — nunca
 // mexe no resto do estado. Isso é o que garante que um checklist finalizado não
 // "suma" por causa de outro salvamento acontecendo em outro aparelho ao mesmo tempo.
-function _fbSaveCompletion(modeloId){
-  saveLocalCache();
-  if(!_fbUsable||!_db)return;
-  const hoje=serviceKey();
-  const comp=S.op?.completions?.[OPLOJA]?.[hoje]?.[modeloId];
-  if(!comp)return;
-  _db.ref(`${_FBCOMP}/${OPLOJA}/${hoje}/${modeloId}`).set(comp).catch(e=>{
-    console.warn('Erro ao sincronizar checklist:',e);
-    toast('⚠️ Erro ao sincronizar checklist. Foi salvo localmente neste aparelho.',6000);
+function _completionStatus(){
+  const count=_completionQueue?.count()||0;
+  const el=document.getElementById('checklist-sync-status');
+  if(el)el.textContent=_completionStorageError?'Falha ao guardar checklist neste aparelho':count?`${count} checklist(s) aguardando envio`:'Checklists sincronizados';
+  if(count||_completionStorageError)setSdot('saving');
+}
+function _initCompletionQueue(){
+  if(_completionQueue)return;
+  _completionQueue=ChecklistSync.create({
+    storage:localStorage,key:SK+'_pending_completions',
+    write:async(path,patch)=>{
+      if(!_fbUsable||!_db)return false;
+      const result=await _db.ref(`${_FBCOMP}/${OPLOJA}/${path}`).transaction(current=>ChecklistSync.merge(current,patch),undefined,false);
+      if(!result.committed)throw new Error('Checklist não confirmado pelo servidor');
+      const [date,id]=path.split('/');
+      _compCache||={};_compCache[date]||={};_compCache[date][id]=result.snapshot.val();
+      return true;
+    },
+    onChange:()=>{_applyCompCache();saveLocalCache();_completionStatus();if(me)reRenderAll();},
+    onError:error=>{console.warn('Checklist aguardando nova tentativa:',error);_completionStatus();}
   });
 }
+function _fbSaveCompletion(modeloId,hoje=window._xDate||serviceKey()){
+  const comp=S.op?.completions?.[OPLOJA]?.[hoje]?.[modeloId];
+  if(!comp)return false;
+  try{
+    _initCompletionQueue();
+    _completionQueue.enqueue(`${hoje}/${modeloId}`,comp);
+    _completionStorageError=false;
+    saveLocalCache();_completionStatus();return true;
+  }catch(error){
+    _completionStorageError=true;_completionStatus();
+    console.error('Não foi possível guardar o checklist:',error);
+    toast('Não foi possível guardar o checklist. Mantenha esta tela aberta e tente novamente.',8000);
+    return false;
+  }
+}
 function _applyCompCache(){
-  if(!_compCache||!S)return;
+  if(!S)return;
   if(!S.op)S.op={};
   S.op.completions=S.op.completions||{};
-  S.op.completions[OPLOJA]=_compCache;
+  const base=_compCache||S.op.completions[OPLOJA]||{};
+  S.op.completions[OPLOJA]=_completionQueue?_completionQueue.overlay(base):JSON.parse(JSON.stringify(base));
 }
 function _tryMigrateCompletions(){
   if(_compMigrated||!_compSnapReceived||!_legacyChecked)return;
-  if(_compCache&&Object.keys(_compCache).length){_compMigrated=true;return;}
   if(_legacyCompletions&&Object.keys(_legacyCompletions).length){
     _compMigrated=true;
-    _db.ref(`${_FBCOMP}/${OPLOJA}`).set(_legacyCompletions).catch(e=>console.warn('Erro ao migrar completions antigas:',e));
+    for(const [date,models] of Object.entries(_legacyCompletions)){
+      for(const [id,comp] of Object.entries(models||{})){
+        _db.ref(`${_FBCOMP}/${OPLOJA}/${date}/${id}`).transaction(current=>current||comp,undefined,false)
+          .catch(e=>{_compMigrated=false;console.warn('Erro ao migrar completion antiga:',e);});
+      }
+    }
   }else{
     _compMigrated=true;
   }
@@ -2994,12 +3131,14 @@ function opOpenExecutarChecklist(modeloId){
   if(!m)return;
   window._xModelo=modeloId;window._xPasso=false;window._xPassoIdx=0;
   const hoje=serviceKey();
+  window._xDate=hoje;
+  if(S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId]?.status==='feito'){opVerCompChecklist(modeloId,hoje);return;}
   if(!S.op.completions)S.op.completions={};
   if(!S.op.completions[OPLOJA])S.op.completions[OPLOJA]={};
   if(!S.op.completions[OPLOJA][hoje])S.op.completions[OPLOJA][hoje]={};
+  try{_initCompletionQueue();_completionQueue.observe(`${hoje}/${modeloId}`,S.op.completions[OPLOJA][hoje][modeloId]||{});}catch(error){console.warn(error);}
   if(!S.op.completions[OPLOJA][hoje][modeloId])S.op.completions[OPLOJA][hoje][modeloId]={items:{},status:'pendente'};
-  saveLocal();
-  _fbSaveCompletion(modeloId);
+  _fbSaveCompletion(modeloId,hoje);
   opRenderExec();
   document.getElementById('exec-ov').classList.add('show');
 }
@@ -3007,7 +3146,7 @@ function opRenderExec(){
   const modeloId=window._xModelo;
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
   if(!m)return;
-  const hoje=serviceKey();
+  const hoje=window._xDate||serviceKey();
   const comp=S.op.completions[OPLOJA][hoje][modeloId]||{items:{}};
   const funcs=S.op.funcionarios||[];
   const respNomes=(m.responsaveis||[]).map(id=>funcs.find(f=>f.id===id)?.nome).filter(Boolean);
@@ -3102,13 +3241,12 @@ function opXToggle(itemId){
   if(b){b.classList.toggle('open');if(a)a.textContent=b.classList.contains('open')?'▴':'▾';}
 }
 function opXSetItem(itemId,tipo){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions[OPLOJA][hoje][modeloId];
   if(!comp.items)comp.items={};
   if(!comp.items[itemId])comp.items[itemId]={};
   comp.items[itemId].ok=(tipo==='ok');
   comp.items[itemId].nok=(tipo==='nok');
-  saveLocal();
   _fbSaveCompletion(modeloId);
   const card=document.getElementById(`xcard-${itemId}`);
   if(card){
@@ -3122,29 +3260,26 @@ function opXSetItem(itemId,tipo){
   opXUpdateProg();
 }
 function opXSetVal(itemId,val){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions[OPLOJA][hoje][modeloId];
   if(!comp.items)comp.items={};
   if(!comp.items[itemId])comp.items[itemId]={};
   comp.items[itemId].valor=val;
-  saveLocal();
   _fbSaveCompletion(modeloId);
   opXUpdateProg();
 }
-let _obsTimer=null;
 function opXSetObs(itemId,obs){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!comp)return;
   if(!comp.items)comp.items={};
   if(!comp.items[itemId])comp.items[itemId]={};
   comp.items[itemId].obs=obs;
-  clearTimeout(_obsTimer);
-  _obsTimer=setTimeout(()=>{saveLocal();_fbSaveCompletion(modeloId);},1200);
+  _fbSaveCompletion(modeloId,hoje);
 }
 function opXAttachFoto(itemId,input){
   if(!input.files||!input.files[0])return;
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!comp){toast('⚠️ Erro interno. Feche e abra o checklist novamente.',5000);return;}
   if(!comp.items)comp.items={};
@@ -3156,10 +3291,12 @@ function opXAttachFoto(itemId,input){
   const MAX=420;
   const _salvar=(compressed)=>{
     try{
-      const fi=comp.items[itemId].fotos.length;
-      comp.items[itemId].fotos.push(compressed);
-      saveLocal();
-      _fbSaveCompletion(modeloId);
+      const current=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
+      if(!current||current.status==='feito')throw new Error('Checklist já finalizado ou indisponível');
+      current.items||={};current.items[itemId]||={};current.items[itemId].fotos||=[];
+      const fi=current.items[itemId].fotos.length;
+      current.items[itemId].fotos.push(compressed);
+      if(!_fbSaveCompletion(modeloId,hoje))return;
       const gridEl=document.getElementById(`xfoto-grid-${itemId}`);
       if(gridEl){
         gridEl.style.marginBottom='10px';
@@ -3168,7 +3305,7 @@ function opXAttachFoto(itemId,input){
         thumb.innerHTML=`<img src="${compressed}" style="width:80px;height:80px;object-fit:cover;border-radius:8px;border:2px solid var(--acc);cursor:pointer;display:block;" onclick="opXViewFoto('${itemId}',${fi})"><button onclick="opXDelFoto('${itemId}',${fi})" title="Remover foto" style="position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;background:#ef4444;color:#fff;border:none;cursor:pointer;font-size:.6rem;line-height:1;display:flex;align-items:center;justify-content:center;padding:0;box-shadow:0 1px 4px rgba(0,0,0,.3);">✕</button>`;
         gridEl.appendChild(thumb);
       }
-      toast(`✅ Foto ${fi+1} salva!`);
+      toast(`Foto ${fi+1} guardada. Aguarde a sincronização.`);
     }catch(err){
       console.error('opXAttachFoto _salvar:',err);
       toast('⚠️ Erro ao salvar foto.',5000);
@@ -3216,11 +3353,10 @@ function opXAttachFoto(itemId,input){
   }
 }
 function opXDelFoto(itemId,fi){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!comp?.items?.[itemId]?.fotos)return;
   comp.items[itemId].fotos.splice(fi,1);
-  saveLocal();
   _fbSaveCompletion(modeloId);
   const gridEl=document.getElementById(`xfoto-grid-${itemId}`);
   if(gridEl){
@@ -3233,7 +3369,7 @@ function opXDelFoto(itemId,fi){
   toast('Foto removida.');
 }
 function opXViewFoto(itemId,fi){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!comp?.items?.[itemId]?.fotos?.length)return;
   const fotos=comp.items[itemId].fotos;
@@ -3247,7 +3383,7 @@ function opXViewFoto(itemId,fi){
   </div>`);
 }
 function opXUpdateProg(){
-  const modeloId=window._xModelo,hoje=serviceKey();
+  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!m||!comp)return;
@@ -3259,7 +3395,7 @@ function opXUpdateProg(){
 }
 function opFinalizarChecklist(modeloId){
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
-  const hoje=serviceKey();
+  const hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   const errEl=document.getElementById('xexec-err');
   const showErr=msg=>{if(errEl){errEl.textContent=msg;errEl.style.display='block';}};
@@ -3300,10 +3436,9 @@ function opFinalizarChecklist(modeloId){
     }
   }
   comp.status='feito';comp.finalizadoEm=localISOString();comp.finalizadoPor=me;
-  saveLocal();
-  _fbSaveCompletion(modeloId);
+  if(!_fbSaveCompletion(modeloId,hoje)){showErr('Falha ao guardar. Mantenha esta tela aberta e tente finalizar novamente.');return;}
   document.getElementById('exec-ov').classList.remove('show');
-  renderOperacional();toast('Checklist finalizado!');
+  renderOperacional();toast('Checklist guardado. Aguarde a confirmação de sincronização no topo.',6000);
 }
 function opVerCompChecklist(modeloId,data){
   data=data||serviceKey();
@@ -3569,11 +3704,18 @@ async function _bootLocalOnly(){
     d=await loadGH();
   }
   S=migrateState(d||defState());
+  _applyCompCache();_completionStatus();
   saveLocalCache();
   if(me)reRenderAll();else buildLoginGrid();
 }
 (function(){
   setSdot('loading');
+  try{_initCompletionQueue();_completionQueue.retry();}catch(error){_completionStorageError=true;console.warn(error);}
+  window.addEventListener('online',()=>_completionQueue?.retry());
+  setInterval(()=>_completionQueue?.retry(),15000);
+  window.addEventListener('beforeunload',event=>{
+    if(_completionStorageError||_completionQueue?.count()){event.preventDefault();event.returnValue='';}
+  });
   if(!_fbUsable){
     _bootLocalOnly();
     return;
@@ -3582,11 +3724,12 @@ async function _bootLocalOnly(){
     _db.ref(_FBKEY).on('value',async snap=>{
       const fb=snap.val();
       if(fb&&fb.v){
+        if(!_savePending){_generalBase=JSON.parse(JSON.stringify(fb));delete _generalBase.op?.completions;}
         // Guarda uma cópia das completions no formato antigo (dentro do blob geral),
         // usada só uma vez pra migrar histórico pro nó dedicado (_FBCOMP) — ver _tryMigrateCompletions.
         _legacyCompletions=fb?.op?.completions?.[OPLOJA]||_legacyCompletions;
         _legacyChecked=true;
-        const newer=(!S||!S.lastUp||fb.lastUp>S.lastUp)&&!_savePending;
+        const newer=!_savePending;
         if(newer)S=migrateState(fb);
         _applyCompCache();
         _tryMigrateCompletions();
@@ -3613,6 +3756,7 @@ async function _bootLocalOnly(){
     // Nó dedicado dos checklists preenchidos — sincroniza item a item, isolado do resto do estado.
     _db.ref(`${_FBCOMP}/${OPLOJA}`).on('value',snap=>{
       _compCache=snap.val()||{};
+      for(const [date,models] of Object.entries(_compCache))for(const [id,comp] of Object.entries(models||{}))_completionQueue?.observe(`${date}/${id}`,comp);
       _compSnapReceived=true;
       _applyCompCache();
       _tryMigrateCompletions();
@@ -3630,3 +3774,4 @@ async function _bootLocalOnly(){
 </script>
 </body>
 </html>
+
