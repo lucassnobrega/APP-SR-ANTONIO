@@ -891,7 +891,7 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
           </button>
           <div class="sdot" id="sdot" title="Status de sincronização"></div>
           <span id="checklist-sync-status" role="status" style="font-size:.7rem;max-width:200px;"></span>
-          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.1.1-sync</span>
+          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.2-fotos</span>
         </div>
       </div>
       <div id="p-operacional" class="panel on"></div>
@@ -2029,7 +2029,7 @@ function opSaveTarefa(){
 // Igual à usada nos itens de checklist, mas com resolução um pouco maior (640px)
 // porque aqui a foto costuma ser de um texto (nota, planilha) que precisa ficar legível.
 function _comprimirFoto(file,onDone,onErro){
-  const MAX=640;
+  const MAX=1600;
   const _processar=(bmp)=>{
     try{
       const scale=Math.min(1,MAX/Math.max(bmp.width||MAX,bmp.height||1));
@@ -2037,9 +2037,12 @@ function _comprimirFoto(file,onDone,onErro){
       const h=Math.round((bmp.height||1)*scale)||1;
       const canvas=document.createElement('canvas');
       canvas.width=w;canvas.height=h;
-      canvas.getContext('2d').drawImage(bmp,0,0,w,h);
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);
+      ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
+      ctx.drawImage(bmp,0,0,w,h);
       if(typeof bmp.close==='function')bmp.close();
-      const compressed=canvas.toDataURL('image/jpeg',0.6);
+      const compressed=canvas.toDataURL('image/jpeg',0.85);
       canvas.width=1;canvas.height=1;
       onDone(compressed);
     }catch(err){
@@ -3216,10 +3219,16 @@ function opRenderExec(){
               <button onclick="opXDelFoto('${item.id}',${fi})" title="Remover foto" style="position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;background:#ef4444;color:#fff;border:none;cursor:pointer;font-size:.6rem;line-height:1;display:flex;align-items:center;justify-content:center;padding:0;box-shadow:0 1px 4px rgba(0,0,0,.3);">✕</button>
             </div>`).join('')}
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border:1px dashed var(--line);border-radius:10px;cursor:pointer;font-size:.78rem;font-weight:700;color:var(--muted);transition:border-color .15s;">
-            📷 ${(ist.fotos||[]).length?'Adicionar mais uma foto':'Anexar foto'}
-            <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="opXAttachFoto('${item.id}',this)">
-          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <label class="btn-ghost btn-sm" style="cursor:pointer;">📷 Tirar foto
+              <input type="file" accept="image/*" capture="environment" style="display:none;" onchange="opXAttachFoto('${item.id}',this)">
+            </label>
+            <label class="btn-ghost btn-sm" style="cursor:pointer;">🖼️ Selecionar fotos
+              <input type="file" accept="image/*" multiple style="display:none;" onchange="opXAttachFoto('${item.id}',this)">
+            </label>
+          </div>
+          <div style="font-size:.72rem;color:var(--muted);margin-top:8px;">Pode adicionar várias fotos ao mesmo item. Se for grande, fotografe por partes, de perto. Toque na miniatura para ampliar.</div>
+          <div id="xfoto-status-${item.id}" role="status" style="font-size:.72rem;color:var(--acc);margin-top:6px;"></div>
         </div>
       </div>
     </div>`;
@@ -3278,81 +3287,54 @@ function opXSetObs(itemId,obs){
   comp.items[itemId].obs=obs;
   _fbSaveCompletion(modeloId,hoje);
 }
-function opXAttachFoto(itemId,input){
-  if(!input.files||!input.files[0])return;
+const _xPhotoJobs=new Set();
+async function opXAttachFoto(itemId,input){
+  const files=Array.from(input.files||[]);
+  if(!files.length)return;
   const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
-  const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
-  if(!comp){toast('⚠️ Erro interno. Feche e abra o checklist novamente.',5000);return;}
-  if(!comp.items)comp.items={};
-  if(!comp.items[itemId])comp.items[itemId]={};
-  if(!comp.items[itemId].fotos)comp.items[itemId].fotos=[];
-  const file=input.files[0];
-  input.disabled=true;
-  toast('📷 Processando foto...',6000);
-  const MAX=420;
-  const _salvar=(compressed)=>{
-    try{
-      const current=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
-      if(!current||current.status==='feito')throw new Error('Checklist já finalizado ou indisponível');
-      current.items||={};current.items[itemId]||={};current.items[itemId].fotos||=[];
-      const fi=current.items[itemId].fotos.length;
-      current.items[itemId].fotos.push(compressed);
-      if(!_fbSaveCompletion(modeloId,hoje))return;
-      const gridEl=document.getElementById(`xfoto-grid-${itemId}`);
-      if(gridEl){
-        gridEl.style.marginBottom='10px';
-        const thumb=document.createElement('div');
-        thumb.style.cssText='position:relative;width:80px;height:80px;flex-shrink:0;';
-        thumb.innerHTML=`<img src="${compressed}" style="width:80px;height:80px;object-fit:cover;border-radius:8px;border:2px solid var(--acc);cursor:pointer;display:block;" onclick="opXViewFoto('${itemId}',${fi})"><button onclick="opXDelFoto('${itemId}',${fi})" title="Remover foto" style="position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;background:#ef4444;color:#fff;border:none;cursor:pointer;font-size:.6rem;line-height:1;display:flex;align-items:center;justify-content:center;padding:0;box-shadow:0 1px 4px rgba(0,0,0,.3);">✕</button>`;
-        gridEl.appendChild(thumb);
+  const job=`${hoje}/${modeloId}/${itemId}`;
+  if(_xPhotoJobs.has(job)){toast('Aguarde as fotos deste item terminarem de processar.');return;}
+  _xPhotoJobs.add(job);input.disabled=true;
+  const status=msg=>{const el=document.getElementById(`xfoto-status-${itemId}`);if(el&&window._xModelo===modeloId&&window._xDate===hoje)el.textContent=msg;};
+  let added=0;
+  try{
+    for(const file of files){
+      status(`Processando foto ${added+1} de ${files.length}…`);
+      const compressed=await new Promise((resolve,reject)=>_comprimirFoto(file,resolve,reject));
+      const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
+      if(!comp||comp.status==='feito')throw new Error('Checklist já finalizado ou indisponível.');
+      comp.items||={};comp.items[itemId]||={};comp.items[itemId].fotos||=[];
+      comp.items[itemId].fotos.push(compressed);
+      // A fila guarda também a imagem antes de indicar que ela foi anexada.
+      if(!_fbSaveCompletion(modeloId,hoje)){
+        status('Não foi possível guardar a foto neste aparelho. Mantenha a tela aberta e tente finalizar novamente.');
+        return;
       }
-      toast(`Foto ${fi+1} guardada. Aguarde a sincronização.`);
-    }catch(err){
-      console.error('opXAttachFoto _salvar:',err);
-      toast('⚠️ Erro ao salvar foto.',5000);
-    }finally{
-      input.disabled=false;
-      try{input.value='';}catch(_){}
+      added++;
+      if(window._xModelo===modeloId&&window._xDate===hoje)opXRenderFotos(itemId);
     }
-  };
-  const _processar=(bmp)=>{
-    try{
-      const scale=Math.min(1,MAX/Math.max(bmp.width||MAX,bmp.height||1));
-      const w=Math.round((bmp.width||MAX)*scale)||MAX;
-      const h=Math.round((bmp.height||1)*scale)||1;
-      const canvas=document.createElement('canvas');
-      canvas.width=w;canvas.height=h;
-      canvas.getContext('2d').drawImage(bmp,0,0,w,h);
-      if(typeof bmp.close==='function')bmp.close();
-      const compressed=canvas.toDataURL('image/jpeg',0.50);
-      canvas.width=1;canvas.height=1;
-      _salvar(compressed);
-    }catch(err){
-      if(typeof bmp?.close==='function')bmp.close();
-      console.error('opXAttachFoto _processar:',err);
-      toast('⚠️ Erro ao comprimir foto.',5000);
-      input.disabled=false;
-    }
-  };
-  const _fallback=()=>{
-    const r=new FileReader();
-    r.onerror=()=>{toast('⚠️ Erro ao ler foto.',5000);input.disabled=false;};
-    r.onload=ev=>{
-      setTimeout(()=>{
-        const img=new Image();
-        img.onerror=()=>{toast('⚠️ Erro ao processar foto.',5000);input.disabled=false;};
-        img.onload=()=>_processar(img);
-        img.src=ev.target.result;
-      },80);
-    };
-    r.readAsDataURL(file);
-  };
-  if(typeof createImageBitmap==='function'){
-    createImageBitmap(file).then(_processar).catch(_fallback);
-  }else{
-    _fallback();
+    status(`${added} foto(s) adicionada(s). Você pode tirar ou selecionar mais fotos.`);
+    toast('Fotos guardadas. Confira a sincronização no topo.');
+  }catch(error){
+    console.error('Erro ao anexar fotos:',error);
+    status(`Não foi possível anexar a foto ${added+1}. ${added} foto(s) já adicionada(s). Tente novamente com as restantes.`);
+    toast('Não foi possível processar uma das fotos. Confira o aviso no item.',6000);
+  }finally{
+    _xPhotoJobs.delete(job);input.disabled=false;input.value='';
   }
 }
+function opXRenderFotos(itemId){
+  const fotos=S.op.completions?.[OPLOJA]?.[window._xDate||serviceKey()]?.[window._xModelo]?.items?.[itemId]?.fotos||[];
+  const grid=document.getElementById(`xfoto-grid-${itemId}`);
+  if(!grid)return;
+  grid.style.marginBottom=fotos.length?'10px':'0px';
+  grid.innerHTML=fotos.map((foto,i)=>`<div style="position:relative;width:80px;height:80px;flex-shrink:0;">
+    <img src="${foto}" alt="Foto ${i+1}" style="width:80px;height:80px;object-fit:cover;border-radius:8px;border:2px solid var(--acc);cursor:pointer;" onclick="opXViewFoto('${itemId}',${i})">
+    <button onclick="opXDelFoto('${itemId}',${i})" aria-label="Remover foto ${i+1}" style="position:absolute;top:-6px;right:-6px;width:22px;height:22px;border-radius:50%;background:#ef4444;color:#fff;border:none;cursor:pointer;">✕</button>
+    <span style="position:absolute;bottom:2px;left:4px;font-size:.65rem;background:#000a;color:#fff;padding:1px 4px;border-radius:4px;">${i+1}</span>
+  </div>`).join('');
+}
+
 function opXDelFoto(itemId,fi){
   const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
@@ -3369,20 +3351,46 @@ function opXDelFoto(itemId,fi){
   }
   toast('Foto removida.');
 }
-function opXViewFoto(itemId,fi){
-  const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
-  const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
-  if(!comp?.items?.[itemId]?.fotos?.length)return;
-  const fotos=comp.items[itemId].fotos;
-  fi=Math.max(0,Math.min(fi,fotos.length-1));
-  openModal(`<div style="padding:16px 20px;max-width:min(90vw,640px);">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-      <span style="font-weight:700;font-size:.9rem;">${fotos.length>1?`Foto ${fi+1} de ${fotos.length}`:'Foto anexada'}</span>
-      <button class="btn-ghost btn-sm" onclick="closeModal()">Fechar ✕</button>
-    </div>
-    <img src="${fotos[fi]}" style="width:100%;max-height:65vh;object-fit:contain;border-radius:10px;background:var(--panel);">
+function opShowFotos(fotos,fi=0,onBack=null){
+  if(!fotos.length)return;
+  window._photoViewer={fotos:[...fotos],index:Math.max(0,Math.min(fi,fotos.length-1)),onBack};
+  opPhotoRender();
+}
+function opPhotoRender(){
+  const view=window._photoViewer;
+  openWideModal(`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+    <strong style="flex:1;">Foto ${view.index+1} de ${view.fotos.length}</strong>
+    <button class="btn-ghost btn-sm" onclick="opPhotoZoom(this)">Ampliar</button>
+    <button class="btn-ghost btn-sm" onclick="opPhotoClose()">${view.onBack?'Voltar':'Fechar'}</button>
+  </div>
+  <div id="photo-viewport" style="overflow:auto;max-height:70vh;background:var(--panel2);border-radius:10px;">
+    <img id="photo-full" src="${view.fotos[view.index]}" alt="Foto ${view.index+1}" style="display:block;width:100%;height:auto;max-width:none;">
+  </div>
+  <div style="display:flex;gap:10px;justify-content:center;margin-top:12px;">
+    <button class="btn-ghost btn-sm" onclick="opPhotoStep(-1)" ${view.index===0?'disabled':''}>← Anterior</button>
+    <button class="btn-ghost btn-sm" onclick="opPhotoStep(1)" ${view.index===view.fotos.length-1?'disabled':''}>Próxima →</button>
   </div>`);
 }
+function opPhotoZoom(button){
+  const img=document.getElementById('photo-full');if(!img)return;
+  const zoomed=img.dataset.zoomed==='1';
+  img.dataset.zoomed=zoomed?'0':'1';
+  img.style.width=zoomed?'100%':Math.max(img.naturalWidth,img.clientWidth*2)+'px';
+  button.textContent=zoomed?'Ampliar':'Ajustar à tela';
+}
+function opPhotoStep(delta){
+  const view=window._photoViewer;
+  view.index=Math.max(0,Math.min(view.index+delta,view.fotos.length-1));opPhotoRender();
+}
+function opPhotoClose(){
+  const back=window._photoViewer?.onBack;window._photoViewer=null;
+  if(back)back();else closeModal();
+}
+function opXViewFoto(itemId,fi){
+  const fotos=S.op.completions?.[OPLOJA]?.[window._xDate||serviceKey()]?.[window._xModelo]?.items?.[itemId]?.fotos||[];
+  opShowFotos(fotos,fi);
+}
+
 function opXUpdateProg(){
   const modeloId=window._xModelo,hoje=window._xDate||serviceKey();
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
@@ -3400,6 +3408,7 @@ function opFinalizarChecklist(modeloId){
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   const errEl=document.getElementById('xexec-err');
   const showErr=msg=>{if(errEl){errEl.textContent=msg;errEl.style.display='block';}};
+  if([..._xPhotoJobs].some(key=>key.startsWith(`${hoje}/${modeloId}/`))){showErr('Aguarde o processamento das fotos antes de finalizar.');return;}
   if(!comp){showErr('Erro interno — tente fechar e abrir o checklist novamente.');return;}
   if(m&&(m.items||[]).length>0){
     const unchecked=(m.items||[]).filter(it=>{
@@ -3512,15 +3521,7 @@ function opVerCompChecklist(modeloId,data){
 }
 function opModalViewFoto(modeloId,data,itemId,fi){
   const fotos=S.op.completions?.[OPLOJA]?.[data]?.[modeloId]?.items?.[itemId]?.fotos||[];
-  fi=Math.max(0,Math.min(fi,fotos.length-1));
-  if(!fotos.length)return;
-  openModal(`<div style="padding:16px 20px;max-width:min(90vw,640px);">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-      <span style="font-weight:700;font-size:.9rem;">${fotos.length>1?`Foto ${fi+1} de ${fotos.length}`:'Foto'}</span>
-      <button class="btn-ghost btn-sm" onclick="closeModal()">Fechar ✕</button>
-    </div>
-    <img src="${fotos[fi]}" style="width:100%;max-height:65vh;object-fit:contain;border-radius:10px;background:var(--panel2);">
-  </div>`);
+  opShowFotos(fotos,fi,()=>opVerCompChecklist(modeloId,data));
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -3775,4 +3776,5 @@ async function _bootLocalOnly(){
 </script>
 </body>
 </html>
+
 
