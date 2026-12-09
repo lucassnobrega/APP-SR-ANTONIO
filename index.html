@@ -891,7 +891,7 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
           </button>
           <div class="sdot" id="sdot" title="Status de sincronização"></div>
           <span id="checklist-sync-status" role="status" style="font-size:.7rem;max-width:200px;"></span>
-          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.1-sync</span>
+          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.1.1-sync</span>
         </div>
       </div>
       <div id="p-operacional" class="panel on"></div>
@@ -1434,6 +1434,7 @@ function _completionStatus(){
   const el=document.getElementById('checklist-sync-status');
   if(el)el.textContent=_completionStorageError?'Falha ao guardar checklist neste aparelho':count?`${count} checklist(s) aguardando envio`:'Checklists sincronizados';
   if(count||_completionStorageError)setSdot('saving');
+  else if(_fbReady&&!_savePending)setSdot('ok');
 }
 function _initCompletionQueue(){
   if(_completionQueue)return;
