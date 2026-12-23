@@ -891,7 +891,7 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
           </button>
           <div class="sdot" id="sdot" title="Status de sincronização"></div>
           <span id="checklist-sync-status" role="status" style="font-size:.7rem;max-width:200px;"></span>
-          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.2-fotos</span>
+          <span style="font-size:.52rem;color:var(--muted2);letter-spacing:.04em;opacity:.5;" title="Versão do app">v1.2.1-fotos</span>
         </div>
       </div>
       <div id="p-operacional" class="panel on"></div>
@@ -958,18 +958,31 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
   }
   function create({storage,key,write,onChange=()=>{},onError=()=>{}}){
     let queue=JSON.parse(storage.getItem(key)||'{}');
-    const active=new Set(),baseline={};
-    const persist=()=>storage.setItem(key,JSON.stringify(queue));
+    const active=new Set(),baseline={},durable=new WeakSet(),storageErrors=new Map();
+    Object.values(queue).forEach(entry=>durable.add(entry));
+    let persistence=Promise.resolve();
+    function persist(){
+      const snapshot=JSON.stringify(queue);
+      const task=persistence.then(()=>storage.setItem(key,snapshot));
+      persistence=task.catch(()=>{});
+      return task;
+    }
+    async function ensureDurable(path,entry){
+      if(durable.has(entry))return;
+      try{await persist();durable.add(entry);storageErrors.delete(path);}
+      catch(error){storageErrors.set(path,error);throw error;}
+    }
     async function flush(path){
       if(active.has(path)||!queue[path])return;
       active.add(path);
       const entry=queue[path];
       try{
+        await ensureDurable(path,entry);
         const result=await write(path,entry.patch);
         if(!result)return;
         if(queue[path]===entry){
           delete queue[path];
-          try{persist();}catch(error){queue[path]=entry;throw error;}
+          try{await persist();}catch(error){if(!queue[path])queue[path]=entry;throw error;}
         }
       }catch(error){onError(error);}
       finally{active.delete(path);onChange();}
@@ -977,15 +990,22 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
     }
     return {
       count:()=>Object.keys(queue).length,
+      hasStorageError:()=>storageErrors.size>0,
+      unsettled:()=>Object.values(queue).some(entry=>!durable.has(entry)),
       observe(path,value){if(!queue[path])baseline[path]=copy(value||{});},
-      enqueue(path,value){
+      async enqueue(path,value){
         const patch=diff(baseline[path]||{},value);
-        if(!Object.keys(patch).length)return;
+        if(!Object.keys(patch).length){
+          if(queue[path]){await ensureDurable(path,queue[path]);flush(path);}
+          return;
+        }
         const previous=queue[path];
         queue[path]={patch:{...previous?.patch,...patch}};
         // Em falta de espaço, preserve também em memória e avise para não fechar a aba.
-        persist();
+        const entry=queue[path];
         baseline[path]=copy(value);
+        onChange();
+        await ensureDurable(path,entry);
         onChange();flush(path);
       },
       overlay(data){
@@ -997,6 +1017,54 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
         return result;
       },
       retry(){for(const path of Object.keys(queue))flush(path);}
+    };
+  }
+  // IndexedDB evita o limite pequeno de localStorage para fotos e confirma cada gravação.
+  async function openStorage({indexedDB,legacy,key}){
+    if(!indexedDB)throw new Error('Armazenamento de fotos indisponível neste navegador');
+    const db=await new Promise((resolve,reject)=>{
+      const request=indexedDB.open('srantonio-checklists-local-v2',1);
+      let settled=false;
+      const timer=setTimeout(()=>{settled=true;reject(new Error('Não foi possível abrir o armazenamento de fotos'));},8000);
+      request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('kv'))request.result.createObjectStore('kv');};
+      request.onerror=()=>{clearTimeout(timer);settled=true;reject(request.error);};
+      request.onsuccess=()=>{clearTimeout(timer);if(settled)request.result.close();else resolve(request.result);};
+    });
+    db.onversionchange=()=>db.close();
+    const access=(mode,action)=>new Promise((resolve,reject)=>{
+      const tx=db.transaction('kv',mode);let result;
+      tx.oncomplete=()=>resolve(result);
+      tx.onabort=()=>reject(tx.error||new Error('Gravação local interrompida'));
+      tx.onerror=()=>{};
+      try{const request=action(tx.objectStore('kv'));if(request)request.onsuccess=()=>{result=request.result;};}
+      catch(error){tx.abort();reject(error);}
+    });
+    const memory={};
+    for(const name of [key,key+'_pending_completions']){
+      const saved=await access('readonly',store=>store.get(name));
+      let old=null;
+      try{old=legacy.getItem(name);}catch(error){console.warn('Cache antigo indisponível',error);}
+      let value=saved||null;
+      if(old){
+        // Preserve uma cópia exata do cache antigo antes de migrar ou liberar espaço.
+        await access('readwrite',store=>store.put(old,'legacy-backup:'+name));
+        if(name.endsWith('_pending_completions')){
+          const pending=JSON.parse(old),current=JSON.parse(saved||'{}');
+          for(const [path,entry] of Object.entries(pending)){
+            current[path]=current[path]?{patch:{...entry.patch,...current[path].patch}}:entry;
+          }
+          value=JSON.stringify(current);
+        }else if(!saved)value=old;
+        await access('readwrite',store=>store.put(value,name));
+        // Somente a cópia já persistida é removida; dados de outras aplicações são preservados.
+        try{if(legacy.getItem(name)===old)legacy.removeItem(name);}catch(error){console.warn(error);}
+      }
+      memory[name]=value;
+    }
+    return {
+      getItem:name=>memory[name]||null,
+      async setItem(name,value){await access('readwrite',store=>store.put(value,name));memory[name]=value;},
+      close:()=>db.close()
     };
   }
   // Mescla alterações locais com o estado atual, inclusive listas identificadas por id.
@@ -1023,7 +1091,7 @@ select.f-in,select.finput{appearance:none;cursor:pointer;background-image:url("d
     }
     return after;
   }
-  const api={create,diff,merge,mergeState};
+  const api={create,diff,merge,mergeState,openStorage};
   if(typeof module!=='undefined')module.exports=api;else root.ChecklistSync=api;
 })(typeof window==='undefined'?globalThis:window);
 
@@ -1146,7 +1214,7 @@ function openModal(html){const b=document.getElementById('modal-body');if(b&&htm
 function openWideModal(html){openModal(html);const m=document.querySelector('#gen-modal .modal');if(m)m.style.maxWidth='960px';}
 function closeModal(){document.getElementById('gen-modal').classList.remove('show');}
 function setSdot(state){
-  if(state==='ok'&&(_completionStorageError||_completionQueue?.count()))state='saving';
+  if(state==='ok'&&(_completionStorageError||_completionWrites||_completionQueue?.count()))state='saving';
   const el=document.getElementById('sdot');if(!el)return;
   const map={loading:'#94a3b8',ok:'#22c55e',saving:'#f59e0b',err:'#ef4444',off:'#64748b',local:'#60a5fa'};
   el.style.background=map[state]||'#94a3b8';
@@ -1369,8 +1437,20 @@ function migrateState(d){
   d.op.errosProcesso=d.op.errosProcesso.filter(e=>e.status==='pendente'||!e.date||e.date>=cutKey);
   return d;
 }
-function loadLocal(){try{const d=JSON.parse(localStorage.getItem(SK)||'null');return(d&&d.v)?d:null;}catch(e){return null;}}
-function saveLocalCache(){if(!S)return;try{localStorage.setItem(SK,JSON.stringify(S));}catch(e){console.warn('Cache local cheio ou indisponível:',e);}}
+let _localPhotoStore=null,_completionInitPromise=null,_completionWrites=0,_cacheTimer=null;
+function loadLocal(){
+  try{const d=JSON.parse(_localPhotoStore?_localPhotoStore.getItem(SK):localStorage.getItem(SK)||'null');return d&&d.v?d:null;}catch(error){return null;}
+}
+function saveLocalCache(){
+  if(!S||!_localPhotoStore)return;
+  clearTimeout(_cacheTimer);
+  _cacheTimer=setTimeout(()=>{
+    // O histórico completo continua no servidor. A fila guarda todas as entregas pendentes.
+    const date=serviceKey();
+    const cached={...S,op:{...S.op,completions:{[OPLOJA]:{[date]:S.op?.completions?.[OPLOJA]?.[date]||{}}}}};
+    _localPhotoStore.setItem(SK,JSON.stringify(cached)).catch(error=>console.warn('Cache indisponível; fila de envio preservada:',error));
+  },500);
+}
 async function loadGH(){
   try{
     const r=await fetch(GH_RAW+'?t='+Date.now());
@@ -1430,43 +1510,55 @@ function saveLocal(){
 // mexe no resto do estado. Isso é o que garante que um checklist finalizado não
 // "suma" por causa de outro salvamento acontecendo em outro aparelho ao mesmo tempo.
 function _completionStatus(){
+  _completionStorageError=!!_completionQueue?.hasStorageError()||(!_completionQueue&&!!_completionStorageError);
   const count=_completionQueue?.count()||0;
+  const saving=_completionWrites>0||_completionQueue?.unsettled();
   const el=document.getElementById('checklist-sync-status');
-  if(el)el.textContent=_completionStorageError?'Falha ao guardar checklist neste aparelho':count?`${count} checklist(s) aguardando envio`:'Checklists sincronizados';
-  if(count||_completionStorageError)setSdot('saving');
+  if(el)el.textContent=_completionStorageError?'Falha ao guardar neste aparelho — tente novamente':saving?'Guardando no aparelho…':count?`${count} checklist(s) aguardando envio`:'Checklists sincronizados';
+  if(_completionStorageError)setSdot('err');
+  else if(count||saving)setSdot('saving');
   else if(_fbReady&&!_savePending)setSdot('ok');
 }
-function _initCompletionQueue(){
+async function _initCompletionQueue(){
   if(_completionQueue)return;
-  _completionQueue=ChecklistSync.create({
-    storage:localStorage,key:SK+'_pending_completions',
-    write:async(path,patch)=>{
-      if(!_fbUsable||!_db)return false;
-      const result=await _db.ref(`${_FBCOMP}/${OPLOJA}/${path}`).transaction(current=>ChecklistSync.merge(current,patch),undefined,false);
-      if(!result.committed)throw new Error('Checklist não confirmado pelo servidor');
-      const [date,id]=path.split('/');
-      _compCache||={};_compCache[date]||={};_compCache[date][id]=result.snapshot.val();
-      return true;
-    },
-    onChange:()=>{_applyCompCache();saveLocalCache();_completionStatus();if(me)reRenderAll();},
-    onError:error=>{console.warn('Checklist aguardando nova tentativa:',error);_completionStatus();}
-  });
+  if(!_completionInitPromise){
+    _completionInitPromise=(async()=>{
+      _localPhotoStore=await ChecklistSync.openStorage({indexedDB:window.indexedDB,legacy:localStorage,key:SK});
+      _completionQueue=ChecklistSync.create({
+        storage:_localPhotoStore,key:SK+'_pending_completions',
+        write:async(path,patch)=>{
+          if(!_fbUsable||!_db)return false;
+          const result=await _db.ref(`${_FBCOMP}/${OPLOJA}/${path}`).transaction(current=>ChecklistSync.merge(current,patch),undefined,false);
+          if(!result.committed)throw new Error('Checklist não confirmado pelo servidor');
+          const [date,id]=path.split('/');
+          _compCache||={};_compCache[date]||={};_compCache[date][id]=result.snapshot.val();
+          return true;
+        },
+        onChange:()=>{_applyCompCache();saveLocalCache();_completionStatus();if(me)reRenderAll();},
+        onError:error=>{console.warn('Checklist aguardando nova tentativa:',error);_completionStatus();}
+      });
+      _completionStorageError=false;
+    })().catch(error=>{_completionInitPromise=null;throw error;});
+  }
+  return _completionInitPromise;
 }
-function _fbSaveCompletion(modeloId,hoje=window._xDate||serviceKey()){
+async function _fbSaveCompletion(modeloId,hoje=window._xDate||serviceKey()){
   const comp=S.op?.completions?.[OPLOJA]?.[hoje]?.[modeloId];
   if(!comp)return false;
+  const snapshot=JSON.parse(JSON.stringify(comp));
+  _completionWrites++;_completionStatus();
   try{
-    _initCompletionQueue();
-    _completionQueue.enqueue(`${hoje}/${modeloId}`,comp);
-    _completionStorageError=false;
-    saveLocalCache();_completionStatus();return true;
+    await _initCompletionQueue();
+    await _completionQueue.enqueue(`${hoje}/${modeloId}`,snapshot);
+    saveLocalCache();return true;
   }catch(error){
-    _completionStorageError=true;_completionStatus();
+    _completionStorageError=true;
     console.error('Não foi possível guardar o checklist:',error);
-    toast('Não foi possível guardar o checklist. Mantenha esta tela aberta e tente novamente.',8000);
+    toast('Não foi possível guardar no aparelho. Mantenha a tela aberta e tente novamente. Se persistir, confira o espaço livre do celular.',8000);
     return false;
-  }
+  }finally{_completionWrites--;_completionStatus();}
 }
+
 function _applyCompCache(){
   if(!S)return;
   if(!S.op)S.op={};
@@ -3130,7 +3222,7 @@ function opDelItem(idx){
 // ══════════════════════════════════════════════════════════════
 // OP: EXECUÇÃO DE CHECKLIST
 // ══════════════════════════════════════════════════════════════
-function opOpenExecutarChecklist(modeloId){
+async function opOpenExecutarChecklist(modeloId){
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
   if(!m)return;
   window._xModelo=modeloId;window._xPasso=false;window._xPassoIdx=0;
@@ -3140,7 +3232,7 @@ function opOpenExecutarChecklist(modeloId){
   if(!S.op.completions)S.op.completions={};
   if(!S.op.completions[OPLOJA])S.op.completions[OPLOJA]={};
   if(!S.op.completions[OPLOJA][hoje])S.op.completions[OPLOJA][hoje]={};
-  try{_initCompletionQueue();_completionQueue.observe(`${hoje}/${modeloId}`,S.op.completions[OPLOJA][hoje][modeloId]||{});}catch(error){console.warn(error);}
+  try{await _initCompletionQueue();_completionQueue.observe(`${hoje}/${modeloId}`,S.op.completions[OPLOJA][hoje][modeloId]||{});}catch(error){console.warn(error);}
   if(!S.op.completions[OPLOJA][hoje][modeloId])S.op.completions[OPLOJA][hoje][modeloId]={items:{},status:'pendente'};
   _fbSaveCompletion(modeloId,hoje);
   opRenderExec();
@@ -3306,7 +3398,7 @@ async function opXAttachFoto(itemId,input){
       comp.items||={};comp.items[itemId]||={};comp.items[itemId].fotos||=[];
       comp.items[itemId].fotos.push(compressed);
       // A fila guarda também a imagem antes de indicar que ela foi anexada.
-      if(!_fbSaveCompletion(modeloId,hoje)){
+      if(!await _fbSaveCompletion(modeloId,hoje)){
         status('Não foi possível guardar a foto neste aparelho. Mantenha a tela aberta e tente finalizar novamente.');
         return;
       }
@@ -3402,7 +3494,7 @@ function opXUpdateProg(){
   const pb=document.querySelector('.xprog-bar'),pt=document.querySelector('.xprog-txt');
   if(pb)pb.style.width=pct+'%';if(pt)pt.textContent=`${feitos} DE ${total} (${pct}%)`;
 }
-function opFinalizarChecklist(modeloId){
+async function opFinalizarChecklist(modeloId){
   const m=(S.op.checklistModelos?.[OPLOJA]||[]).find(x=>x.id===modeloId);
   const hoje=window._xDate||serviceKey();
   const comp=S.op.completions?.[OPLOJA]?.[hoje]?.[modeloId];
@@ -3446,7 +3538,7 @@ function opFinalizarChecklist(modeloId){
     }
   }
   comp.status='feito';comp.finalizadoEm=localISOString();comp.finalizadoPor=me;
-  if(!_fbSaveCompletion(modeloId,hoje)){showErr('Falha ao guardar. Mantenha esta tela aberta e tente finalizar novamente.');return;}
+  if(!await _fbSaveCompletion(modeloId,hoje)){showErr('Falha ao guardar. Mantenha esta tela aberta e tente finalizar novamente.');return;}
   document.getElementById('exec-ov').classList.remove('show');
   renderOperacional();toast('Checklist guardado. Aguarde a confirmação de sincronização no topo.',6000);
 }
@@ -3710,13 +3802,15 @@ async function _bootLocalOnly(){
   saveLocalCache();
   if(me)reRenderAll();else buildLoginGrid();
 }
-(function(){
+(async function(){
   setSdot('loading');
-  try{_initCompletionQueue();_completionQueue.retry();}catch(error){_completionStorageError=true;console.warn(error);}
+  try{await _initCompletionQueue();_completionQueue.retry();}catch(error){_completionStorageError=true;console.warn(error);}
+  const initialCache=loadLocal();
+  if(initialCache){S=migrateState(initialCache);_applyCompCache();buildLoginGrid();}
   window.addEventListener('online',()=>_completionQueue?.retry());
   setInterval(()=>_completionQueue?.retry(),15000);
   window.addEventListener('beforeunload',event=>{
-    if(_completionStorageError||_completionQueue?.count()){event.preventDefault();event.returnValue='';}
+    if(_completionStorageError||_completionWrites||_completionQueue?.count()||_xPhotoJobs.size){event.preventDefault();event.returnValue='';}
   });
   if(!_fbUsable){
     _bootLocalOnly();
@@ -3736,7 +3830,7 @@ async function _bootLocalOnly(){
         _applyCompCache();
         _tryMigrateCompletions();
         _fbReady=true;
-        setSdot('ok');
+        setSdot('ok');_completionStatus();
         saveLocalCache();
         if(me)reRenderAll();else buildLoginGrid();
       }else{
@@ -3745,7 +3839,7 @@ async function _bootLocalOnly(){
         S=migrateState(base||defState());
         _applyCompCache();
         _fbReady=true;
-        setSdot('ok');
+        setSdot('ok');_completionStatus();
         _fbSave();
         buildLoginGrid();
       }
@@ -3776,5 +3870,6 @@ async function _bootLocalOnly(){
 </script>
 </body>
 </html>
+
 
 
